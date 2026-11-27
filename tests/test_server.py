@@ -21,13 +21,21 @@ with patch.dict(os.environ, {'CODEX_API_TOKEN': 'test-token'}):
     spec.loader.exec_module(server)
 
 
+USAGE = {"input_tokens": 120, "cached_input_tokens": 80, "output_tokens": 30, "total_tokens": 150}
+
+
+def events(text, usage=USAGE):
+    return (json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": text}})
+            + '\n' + json.dumps({"type": "turn.completed", "usage": usage})).encode()
+
+
 class ServerTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.client = AsyncClient(
             transport=ASGITransport(app=server.app), base_url="http://testserver")
         self.addAsyncCleanup(self.client.aclose)
         self.process = Mock(returncode=0)
-        self.process.communicate = AsyncMock(return_value=('Xin chào'.encode(), b''))
+        self.process.communicate = AsyncMock(return_value=(events('Xin chào'), b''))
         self.workdirs = []
 
         async def execute(*command, **kwargs):
@@ -58,10 +66,10 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         model = 'client-selected-model'
         response = await self.post({'prompt': prompt, 'model': model})
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json(), {'success': True, 'result': 'Xin chào'})
+        self.assertEqual(response.json(), {'success': True, 'result': 'Xin chào', 'usage': USAGE})
         command = self.execute.call_args.args
         self.assertEqual(command, (
-            'codex-test.exe', '--search', 'exec', '--model', model,
+            'codex-test.exe', '--search', 'exec', '--json', '--model', model,
             '--skip-git-repo-check', '--sandbox', 'read-only', '-'))
         self.assertEqual(self.execute.call_args.kwargs['stdin'],
                          server.asyncio.subprocess.PIPE)
@@ -75,7 +83,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
                 'model': 'video-model',
             }, headers={'X-API-Key': 'test-token'})
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json(), {'success': True, 'result': 'Xin chào'})
+        self.assertEqual(response.json(), {'success': True, 'result': 'Xin chào', 'usage': USAGE})
         self.assertIn('video-model', self.execute.call_args.args)
         self.process.communicate.assert_awaited_once_with(
             input=b'Generate deterministic rain configuration')
@@ -87,13 +95,13 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         html = ('<!DOCTYPE html><html><body><button id="count">0</button>'
                 '<script>document.querySelector("button").onclick = '
                 'event => event.target.textContent++;</script></body></html>')
-        self.process.communicate.return_value = (html.encode('utf-8'), b'')
+        self.process.communicate.return_value = (events(html), b'')
         with patch.object(server, 'load_template') as template:
             response = await self.client.post('/generate', json={
                 'prompt': prompt, 'model': 'html-model',
             }, headers={'X-API-Key': 'test-token'})
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json(), {'success': True, 'result': html})
+        self.assertEqual(response.json(), {'success': True, 'result': html, 'usage': USAGE})
         self.assertIn('html-model', self.execute.call_args.args)
         self.process.communicate.assert_awaited_once_with(input=prompt.encode('utf-8'))
         template.assert_not_called()
@@ -122,6 +130,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_generate_endpoint_reports_codex_failure_and_cleans_directory(self):
         self.process.returncode = 1
+        self.process.communicate.return_value = (b'', b'private diagnostic')
         response = await self.client.post('/generate', json={
             'prompt': 'Generate HTML', 'model': 'html-model'},
             headers={'X-API-Key': 'test-token'})
@@ -145,6 +154,31 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
                     headers={'X-API-Key': 'test-token'})
                 self.assertEqual(response.status_code, 404)
         self.execute.assert_not_called()
+
+    async def test_missing_usage_stays_unknown_instead_of_zero(self):
+        self.process.communicate.return_value = (events('Done', None), b'')
+        response = await self.post({'prompt': 'Hello', 'model': 'test'})
+        self.assertEqual(response.json()['result'], 'Done')
+        self.assertIsNone(response.json()['usage'])
+
+    async def test_tool_logs_and_intermediate_messages_are_not_the_result(self):
+        prefix = b'{"type":"item.completed","item":{"type":"agent_message","text":"Working"}}\n'
+        self.process.communicate.return_value = (prefix + b'{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"private log"}}\n' + events('<html>Done</html>'), b'')
+        response = await self.post({'prompt': 'HTML', 'model': 'test'})
+        self.assertEqual(response.json(), {'success': True, 'result': '<html>Done</html>', 'usage': USAGE})
+
+    async def test_failure_preserves_measured_usage_without_leaking_diagnostics(self):
+        self.process.returncode = 1
+        self.process.communicate.return_value = (events('private message'), b'private error')
+        response = await self.post({'prompt': 'Hello', 'model': 'test'})
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.json(), {'detail': 'Codex execution failed', 'usage': USAGE})
+
+    async def test_json_events_without_final_message_are_rejected(self):
+        self.process.communicate.return_value = (json.dumps({'type': 'turn.completed', 'usage': USAGE}).encode(), b'')
+        response = await self.post({'prompt': 'Hello', 'model': 'test'})
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(response.json()['usage'], USAGE)
 
     async def test_templates_list_and_fetch_mau_01_files_without_codex(self):
         response = await self.client.get('/templates', headers={'X-API-Key': 'test-token'})
@@ -280,7 +314,7 @@ class ImageGenerationTests(unittest.IsolatedAsyncioTestCase):
         self.workdirs = []
         self.artifact = self.PNG
         self.process = Mock(returncode=0)
-        self.process.communicate = AsyncMock(return_value=(b'Image created', b''))
+        self.process.communicate = AsyncMock(return_value=(events('Image created'), b''))
 
         async def execute(*command, **kwargs):
             directory = Path(kwargs['cwd'])
@@ -311,17 +345,17 @@ class ImageGenerationTests(unittest.IsolatedAsyncioTestCase):
         response = await self.post()
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {
-            'success': True, 'output_format': 'png',
+            'success': True, 'output_format': 'png', 'usage': USAGE,
             'data': [{'b64_json': base64.b64encode(self.PNG).decode('ascii')}]})
         command = self.execute.call_args.args
         self.assertEqual(command, (
             'codex-test', '--ask-for-approval', 'never',
-            '--enable', 'image_generation', 'exec', '--model', 'client-model',
+            '--enable', 'image_generation', 'exec', '--json', '--model', 'client-model',
             '--skip-git-repo-check', '--sandbox', 'workspace-write', '-'))
         prompt = self.process.communicate.call_args.kwargs['input'].decode('utf-8')
         self.assertIn('$imagegen', prompt)
         self.assertIn('output.png', prompt)
-        self.assertTrue(prompt.endswith('Vẽ chú mèo trên nền trong suốt'))
+        self.assertTrue(prompt.rstrip('\n').endswith('Vẽ chú mèo trên nền trong suốt'))
         self.assertFalse(self.workdirs[0].exists())
 
     async def test_requires_authentication_without_starting_codex(self):
@@ -346,7 +380,7 @@ class ImageGenerationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertNotIn(prompt, self.execute.call_args.args)
         sent = self.process.communicate.call_args.kwargs['input'].decode('utf-8')
-        self.assertTrue(sent.endswith(prompt))
+        self.assertTrue(sent.rstrip('\n').endswith(prompt.rstrip('\n')))
 
     async def test_successful_text_without_an_image_is_not_success(self):
         self.artifact = None

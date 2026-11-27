@@ -168,3 +168,21 @@ server bị hủy, tiến trình CLI cũng được dừng trước khi dọn th
 
 Khởi động lại Uvicorn sau khi cập nhật. Kiểm thử endpoint dùng CLI giả lập,
 không tạo ảnh thật và không tiêu thụ lượt tạo ảnh của tài khoản.
+
+### Token usage
+
+`/analyze`, `/generate` và `/generate-image` chạy `codex exec --json` và trả thêm
+trường `usage` từ sự kiện `turn.completed`, ví dụ:
+
+```json
+{"input_tokens":120,"cached_input_tokens":80,"output_tokens":30,"total_tokens":150}
+```
+
+Token cache đã nằm trong input. `total_tokens = input_tokens + output_tokens`.
+Nếu CLI không báo số liệu hợp lệ, `usage` là `null`, không giả định bằng 0.
+Lỗi sau khi CLI đã báo usage cũng trả kèm usage nếu có, để bên gọi tính cả
+những lần phải tạo lại. `result` của endpoint text chỉ chứa thông điệp cuối
+cùng của agent, không chứa JSONL sự kiện, log công cụ hoặc thông điệp tiến độ.
+
+Khởi động lại tiến trình uvicorn sau khi cập nhật. Server trả số liệu riêng cho
+mỗi request; ứng dụng gọi server chịu trách nhiệm cộng theo giai đoạn/tác vụ.

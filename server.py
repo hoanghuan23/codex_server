@@ -3,6 +3,7 @@
 
 import asyncio
 import base64
+import json
 import os
 import shutil
 import tempfile
@@ -10,6 +11,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from template_service import load_config, load_template
 
@@ -31,6 +33,41 @@ def resolve_codex_executable():
     if executable:
         return executable
     raise HTTPException(503, "Codex CLI not found; set CODEX_CLI_PATH or PATH")
+
+
+def parse_codex_events(stdout):
+    """Read final agent text and measured usage, never return the event log."""
+    messages = []
+    usages = []
+    failed = False
+    for line in stdout.decode(errors="replace").splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        item = event.get("item")
+        if event.get("type") == "item.completed" and isinstance(item, dict):
+            if item.get("type") == "agent_message" and isinstance(item.get("text"), str):
+                messages.append(item["text"])
+        if event.get("type") == "turn.failed":
+            failed = True
+        if event.get("type") == "turn.completed":
+            usages.append(event.get("usage"))
+    usage = None
+    fields = ("input_tokens", "cached_input_tokens", "output_tokens")
+    if usages and all(isinstance(u, dict) and all(type(u.get(k)) is int and u[k] >= 0
+                     for k in fields) and u["cached_input_tokens"] <= u["input_tokens"] for u in usages):
+        usage = {k: sum(u[k] for u in usages) for k in fields}
+        usage["total_tokens"] = usage["input_tokens"] + usage["output_tokens"]
+    return messages[-1] if messages else "", usage, failed
+
+
+def generation_error(status, detail, usage):
+    if usage is None:
+        raise HTTPException(status, detail)
+    return JSONResponse(status_code=status, content={"detail": detail, "usage": usage})
 
 
 class Request(BaseModel):
@@ -84,7 +121,7 @@ async def generate_image(
                 resolve_codex_executable(),
                 "--ask-for-approval", "never",
                 "--enable", "image_generation",
-                "exec", "--model", data.model,
+                "exec", "--json", "--model", data.model,
                 "--skip-git-repo-check",
                 "--sandbox", "workspace-write", "-",
                 cwd=workdir,
@@ -98,7 +135,7 @@ async def generate_image(
             ) from exc
 
         try:
-            await asyncio.wait_for(
+            stdout, _stderr = await asyncio.wait_for(
                 process.communicate(input=prompt.encode("utf-8")),
                 timeout=IMAGE_GENERATION_TIMEOUT
             )
@@ -112,25 +149,27 @@ async def generate_image(
                 raise
             raise HTTPException(504, "Codex image generation timed out") from exc
 
-        if process.returncode != 0:
-            raise HTTPException(500, "Codex image generation failed")
+        _text, usage, failed = parse_codex_events(stdout)
+        if process.returncode != 0 or failed:
+            return generation_error(500, "Codex image generation failed", usage)
 
         # Only read the fixed artifact in this request's directory, never a path
         # supplied by the client or extracted from the model's response text.
         try:
             if output.is_symlink() or not output.is_file():
-                raise HTTPException(502, "Codex did not produce a PNG image")
+                return generation_error(502, "Codex did not produce a PNG image", usage)
             if output.stat().st_size > MAX_IMAGE_BYTES:
-                raise HTTPException(502, "Generated image exceeds the 20 MiB limit")
+                return generation_error(502, "Generated image exceeds the 20 MiB limit", usage)
             image_bytes = output.read_bytes()
-        except OSError as exc:
-            raise HTTPException(502, "Could not read the generated image") from exc
+        except OSError:
+            return generation_error(502, "Could not read the generated image", usage)
         if not image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
-            raise HTTPException(502, "Codex did not produce a PNG image")
+            return generation_error(502, "Codex did not produce a PNG image", usage)
 
         return {
             "success": True,
             "output_format": "png",
+            "usage": usage,
             "data": [{"b64_json": base64.b64encode(image_bytes).decode("ascii")}]
         }
 
@@ -151,6 +190,7 @@ async def analyze(
                 resolve_codex_executable(),
                 "--search",
                 "exec",
+                "--json",
                 "--model",
                 data.model,
                 "--skip-git-repo-check",
@@ -169,16 +209,13 @@ async def analyze(
 
         stdout, _stderr = await process.communicate(input=prompt_input)
 
-        if process.returncode != 0:
-            raise HTTPException(
-                500,
-                "Codex execution failed"
-            )
+        result, usage, failed = parse_codex_events(stdout)
+        if process.returncode != 0 or failed:
+            return generation_error(500, "Codex execution failed", usage)
+        if not result.strip():
+            return generation_error(502, "Codex did not return a final message", usage)
 
-        return {
-            "success": True,
-            "result": stdout.decode(errors="replace")
-        }
+        return {"success": True, "result": result, "usage": usage}
 
 @app.get("/templates")
 async def list_templates(
