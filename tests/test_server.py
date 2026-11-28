@@ -313,12 +313,15 @@ class ImageGenerationTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.client.aclose)
         self.workdirs = []
         self.artifact = self.PNG
+        self.attachments = []
         self.process = Mock(returncode=0)
         self.process.communicate = AsyncMock(return_value=(events('Image created'), b''))
 
         async def execute(*command, **kwargs):
             directory = Path(kwargs['cwd'])
-            self.assertEqual(list(directory.iterdir()), [])
+            paths = [Path(command[i + 1]) for i, arg in enumerate(command) if arg == '--image']
+            self.assertEqual(set(directory.iterdir()), set(paths))
+            self.attachments.append([path.read_bytes() for path in paths])
             self.workdirs.append(directory)
             if self.artifact is not None:
                 (directory / 'output.png').write_bytes(self.artifact)
@@ -361,6 +364,39 @@ class ImageGenerationTests(unittest.IsolatedAsyncioTestCase):
     async def test_requires_authentication_without_starting_codex(self):
         for headers in ({}, {'X-API-Key': 'wrong'}):
             self.assertEqual((await self.post(headers=headers)).status_code, 401)
+        self.execute.assert_not_called()
+
+    async def test_five_references_are_attached_in_order_with_client_defined_roles(self):
+        images = [self.PNG + bytes([i]) for i in range(5)]
+        prompt = 'Image 1 is a head, images 2-5 are separate body parts. Assemble them.'
+        response = await self.post({'model': 'client-model', 'prompt': prompt,
+            'reference_images': ['data:image/png;base64,' + base64.b64encode(png).decode()
+                                 for png in images]})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.attachments[0], images)
+        sent = self.process.communicate.call_args.kwargs['input'].decode()
+        self.assertIn(prompt, sent)
+        self.assertIn('referenced_image_paths', sent)
+        self.assertNotIn('canonical character identity', sent)
+        self.assertNotIn('modular Lego', sent)
+        self.assertFalse(self.workdirs[0].exists())
+
+    async def test_rejects_invalid_or_too_many_references(self):
+        image = 'data:image/png;base64,' + base64.b64encode(self.PNG).decode()
+        for references in ([image] * 6, ['local.png'], ['data:image/png;base64,!!!'],
+                           ['data:image/png;base64,YmFk']):
+            with self.subTest(references=references):
+                response = await self.post({'model': 'client-model', 'prompt': 'Edit',
+                                            'reference_images': references})
+                self.assertEqual(response.status_code, 422)
+        self.execute.assert_not_called()
+
+    async def test_total_reference_size_is_checked_before_spawning(self):
+        image = 'data:image/png;base64,' + base64.b64encode(self.PNG).decode()
+        with patch.object(server, 'MAX_IMAGE_BYTES', len(self.PNG) * 2):
+            response = await self.post({'model': 'client-model', 'prompt': 'Edit',
+                                       'reference_images': [image] * 3})
+        self.assertEqual(response.status_code, 422)
         self.execute.assert_not_called()
 
     async def test_validates_prompt_and_requires_explicit_model(self):

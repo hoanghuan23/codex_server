@@ -89,7 +89,7 @@ class GenerateRequest(BaseModel):
 
 class GenerateImageRequest(GenerateRequest):
     """Optional PNG data URLs, passed to Codex as actual image attachments."""
-    reference_images: list[str] = Field(default_factory=list, max_length=4)
+    reference_images: list[str] = Field(default_factory=list, max_length=5)
 
 
 def decode_reference_images(values):
@@ -153,9 +153,8 @@ async def generate_image(
                 "\nThe attached reference images are saved here, in attachment order: "
                 + json.dumps(reference_paths)
                 + "\nInspect these images and pass them to the image generation tool as "
-                  "referenced_image_paths. Image 1 is the canonical character identity; "
-                  "other images guide pose/costume. Preserve the canonical face, hair, "
-                  "proportions and outfit. Do not generate from text alone.\n"
+                  "referenced_image_paths. The client prompt defines the role of each "
+                  "image and the requested changes. Do not generate from text alone.\n"
             )
         try:
             process = await asyncio.create_subprocess_exec(

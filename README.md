@@ -166,6 +166,25 @@ hoặc trường không hỗ trợ trả HTTP 422; CLI lỗi trả HTTP 500; kh�
 trả HTTP 502. Request quá 600 giây trả HTTP 504 và dừng tiến trình CLI; khi tác vụ
 server bị hủy, tiến trình CLI cũng được dừng trước khi dọn thư mục.
 
+### Gửi ảnh tham chiếu
+
+Client có thể gửi thêm `reference_images`: tối đa 5 chuỗi PNG dạng
+`data:image/png;base64,...`, tổng PNG đã giải mã không quá 20 MiB.
+Server đính kèm ảnh đúng thứ tự và chuyển prompt do client cung cấp cho AI.
+Vai trò của từng ảnh, yêu cầu chỉnh sửa và cách ghép do client mô tả trong prompt.
+Server không đọc config nhân vật, không chọn bộ phận hoặc tự đặt quy tắc ghép.
+
+```json
+{
+  "model": "your-codex-model",
+  "prompt": "Mô tả vai trò các ảnh theo thứ tự và yêu cầu tạo/chỉnh ảnh...",
+  "reference_images": ["data:image/png;base64,..."]
+}
+```
+
+Phản hồi vẫn là một PNG base64 trong `data[0].b64_json`. Ảnh/base64 không hợp lệ,
+quá 5 ảnh hoặc tổng dữ liệu quá giới hạn trả HTTP 422 trước khi chạy Codex.
+
 Khởi động lại Uvicorn sau khi cập nhật. Kiểm thử endpoint dùng CLI giả lập,
 không tạo ảnh thật và không tiêu thụ lượt tạo ảnh của tài khoản.
 
