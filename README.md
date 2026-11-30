@@ -124,84 +124,81 @@ Token sai hoặc thiếu trả HTTP 401; thiếu `prompt`/`model`, chuỗi rỗn
 không hỗ trợ trả HTTP 422; Codex chạy lỗi trả HTTP 500; không khởi chạy được CLI
 trả HTTP 503. Khởi động lại Uvicorn sau khi cập nhật để nạp endpoint mới.
 
-## Endpoint tạo ảnh qua Codex CLI
+## Endpoint tạo ảnh
 
-`POST /generate-image` nhận JSON `{"prompt":"...","model":"your-model-id"}`
-và header `X-API-Key` trùng `CODEX_API_TOKEN`. `model` là model chạy agent Codex,
-giống `/generate`, không phải ID model `gpt-image-*`. Client phải gửi model;
-server không tự chọn hoặc thay thế model.
+`POST /generate-image` nhận `prompt`, `model` và các trường tùy chọn:
+`reference_images` (tối đa 5 PNG data URL, tổng 20 MiB), `size` ([width, height],
+1..8192), `quality` (`low`, `medium`, `high`, `auto`), `transparent` (boolean).
+Header `X-API-Key` phải trùng `CODEX_API_TOKEN`. Response chứa PNG trong
+`data[0].b64_json`, `usage` và `metrics`.
 
-Endpoint dùng Codex CLI đã đăng nhập, bật tính năng `image_generation` và gọi
-`$imagegen` để tạo đúng một PNG. Không cần cấu hình API key tạo ảnh riêng.
-Cần bản Codex CLI hỗ trợ tính năng này và tài khoản/model có quyền tạo ảnh.
-Xem [tài liệu tạo ảnh chính thức](https://learn.chatgpt.com/docs/image-generation).
+### Backend Codex (mặc định)
+
+`CODEX_IMAGE_BACKEND=codex` dùng Codex app-server đã đăng nhập, được kiểm thử với
+CLI 0.172.0. `model` vẫn là model Codex do client chọn. Mỗi ảnh có thread mới,
+`ephemeral=true`, prompt nền chuyên biệt, reasoning `low`, tắt shell, web, apps,
+multi-agent và tự nạp skill. Không gọi `$imagegen`, không yêu cầu agent copy,
+resize hay kiểm tra file. Reference được gửi một lần dưới dạng localImage trong
+turn đầu; không dùng `exec --image` nên không còn lỗi coi `-` là tên ảnh.
+
+Server theo dõi notification `thread/tokenUsage/updated`, thay snapshot tổng
+thay vì cộng snapshot; notification và image item trùng được bỏ qua. Ngắt khi
+đạt `IMAGE_MAX_MODEL_STEPS` (mặc định 3, khoảng 1..8); giữ lại ảnh đã hoàn thành
+nếu lượt prose cuối lỗi hoặc bị ngắt. Giới hạn thời gian 600 giây. Không fallback
+sang luồng agent đầy đủ hoặc tự retry generation.
+
+`quality` là chỉ dẫn trong prompt cho tool Codex; giao diện tool này không cung
+cấp tham số chất lượng render riêng. Pillow kiểm tra PNG, alpha và resize về
+`size`; sprite dùng contain/pad để giữ toàn bộ silhouette. Backend không xóa nền.
+Reference cũng được kiểm tra bằng Pillow trước khi gửi model.
+
+### Backend Image API trực tiếp
+
+Đặt trong môi trường server:
+
+```dotenv
+CODEX_IMAGE_BACKEND=openai
+OPENAI_API_KEY=your-openai-api-key
+OPENAI_IMAGE_MODEL=your-gpt-image-model-id
+```
+
+`OPENAI_IMAGE_MODEL` phải là model `gpt-image-*` có quyền sử dụng. Nếu không đặt,
+`model` trong request phải là ID GPT Image hợp lệ. Không tự thay model Codex.
+`OPENAI_BASE_URL` tùy chọn, mặc định `https://api.openai.com/v1`.
+
+Backend gọi `/images/generations`, hoặc multipart `/images/edits` khi có ảnh tham
+chiếu, `n=1`, PNG, quality và background được truyền trực tiếp. Không tạo phiên
+agent hay gọi model văn bản trung gian. Chọn kích thước generation theo tỷ lệ
+(1024×1024, 1536×1024 hoặc 1024×1536) rồi resize bằng Pillow về canvas yêu cầu.
+Xem [OpenAI Image API](https://developers.openai.com/api/docs/guides/image-generation).
+
+### Cache và usage
+
+Response thành công được ghi atomic vào `CODEX_IMAGE_CACHE_DIR` (mặc định
+`.image_cache` cạnh module). Cache qua được restart; request đồng thời cùng key
+được gộp trong một process. Chạy Uvicorn một worker nếu cần bảo đảm gộp request
+đồng thời. Đổi prompt/model/ảnh tham chiếu/size/quality/backend sẽ đổi key.
+Client disconnect sau khi response đã được lưu có thể retry mà không sinh lại.
+Cache hit trả usage bằng 0, số bước model và lần sinh ảnh bằng 0; không cộng lại
+usage gốc. Không xóa cache khi khởi động lại.
+
+`usage` gồm input_tokens (đã gồm cache), cached_input_tokens, output_tokens,
+total_tokens = input_tokens + output_tokens. Chưa có số liệu trả `null`.
+`metrics` gồm backend, model_steps, image_tool_calls, other_tool_calls,
+elapsed_seconds, cache_hit và usage_scope. Đếm image item theo ID duy nhất;
+không suy số lần gọi từ số file PNG. Không có event thì để unknown.
+
+`usage_scope=orchestrator` cho Codex chỉ gồm token model trung gian mà Codex báo;
+chi phí/token nội bộ của tool ảnh không được backend này cung cấp.
+`usage_scope=image_model` cho Image API có cả token model ảnh, nên không so sánh
+hai loại usage như cùng một đại lượng.
+
+`/analyze` và `/generate` vẫn dùng `codex exec --json`; parser lấy snapshot usage
+cuối, không cộng các completion lặp. Response text chỉ chứa thông điệp cuối.
+
+Cài lại dependencies từ requirements.txt và khởi động lại Uvicorn port 8000 sau
+khi cập nhật. Kiểm thử không gọi AI thật:
 
 ```bash
-curl http://127.0.0.1:8000/generate-image \
-  -H 'Content-Type: application/json' \
-  -H 'X-API-Key: replace-with-your-api-token' \
-  -d '{"prompt":"Vẽ một chú mèo pixel art, nền trong suốt, kích thước 1024x1024.","model":"your-model-id"}'
+python3 -m unittest discover -s tests -q
 ```
-
-Phản hồi thành công chứa byte ảnh thật được mã hóa base64:
-
-```json
-{"success":true,"output_format":"png","data":[{"b64_json":"iVBORw0KGgo..."}]}
-```
-
-Hiển thị trong trình duyệt bằng
-`img.src = "data:image/png;base64," + response.data[0].b64_json`, hoặc giải mã
-`data[0].b64_json` thành file PNG. Mô tả kích thước, phong cách và nền mong muốn
-trong `prompt`; endpoint không có trường điều khiển kích thước/chất lượng riêng.
-
-Mỗi request chạy trong thư mục tạm riêng với sandbox `workspace-write` để CLI
-có thể chép ảnh vào `output.png`. Server chỉ đọc file cố định này, từ chối symlink,
-kiểm tra chữ ký PNG và giới hạn file ở 20 MiB. Văn bản CLI không được coi là ảnh.
-Thư mục request được dọn sau khi xử lý; bản gốc do CLI lưu trong thư mục ảnh của
-Codex vẫn được quản lý theo cơ chế của CLI.
-
-Token sai/thiếu trả HTTP 401; thiếu `prompt`/`model`, prompt chỉ có khoảng trắng
-hoặc trường không hỗ trợ trả HTTP 422; CLI lỗi trả HTTP 500; không khởi chạy
-được CLI trả HTTP 503; CLI kết thúc nhưng không tạo PNG hợp lệ theo kiểm tra trên
-trả HTTP 502. Request quá 600 giây trả HTTP 504 và dừng tiến trình CLI; khi tác vụ
-server bị hủy, tiến trình CLI cũng được dừng trước khi dọn thư mục.
-
-### Gửi ảnh tham chiếu
-
-Client có thể gửi thêm `reference_images`: tối đa 5 chuỗi PNG dạng
-`data:image/png;base64,...`, tổng PNG đã giải mã không quá 20 MiB.
-Server đính kèm ảnh đúng thứ tự và chuyển prompt do client cung cấp cho AI.
-Vai trò của từng ảnh, yêu cầu chỉnh sửa và cách ghép do client mô tả trong prompt.
-Server không đọc config nhân vật, không chọn bộ phận hoặc tự đặt quy tắc ghép.
-
-```json
-{
-  "model": "your-codex-model",
-  "prompt": "Mô tả vai trò các ảnh theo thứ tự và yêu cầu tạo/chỉnh ảnh...",
-  "reference_images": ["data:image/png;base64,..."]
-}
-```
-
-Phản hồi vẫn là một PNG base64 trong `data[0].b64_json`. Ảnh/base64 không hợp lệ,
-quá 5 ảnh hoặc tổng dữ liệu quá giới hạn trả HTTP 422 trước khi chạy Codex.
-
-Khởi động lại Uvicorn sau khi cập nhật. Kiểm thử endpoint dùng CLI giả lập,
-không tạo ảnh thật và không tiêu thụ lượt tạo ảnh của tài khoản.
-
-### Token usage
-
-`/analyze`, `/generate` và `/generate-image` chạy `codex exec --json` và trả thêm
-trường `usage` từ sự kiện `turn.completed`, ví dụ:
-
-```json
-{"input_tokens":120,"cached_input_tokens":80,"output_tokens":30,"total_tokens":150}
-```
-
-Token cache đã nằm trong input. `total_tokens = input_tokens + output_tokens`.
-Nếu CLI không báo số liệu hợp lệ, `usage` là `null`, không giả định bằng 0.
-Lỗi sau khi CLI đã báo usage cũng trả kèm usage nếu có, để bên gọi tính cả
-những lần phải tạo lại. `result` của endpoint text chỉ chứa thông điệp cuối
-cùng của agent, không chứa JSONL sự kiện, log công cụ hoặc thông điệp tiến độ.
-
-Khởi động lại tiến trình uvicorn sau khi cập nhật. Server trả số liệu riêng cho
-mỗi request; ứng dụng gọi server chịu trách nhiệm cộng theo giai đoạn/tác vụ.

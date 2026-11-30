@@ -303,191 +303,50 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ImageGenerationTests(unittest.IsolatedAsyncioTestCase):
-    PNG = base64.b64decode(
-        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8'
-        '/x8AAwMCAO+aElkAAAAASUVORK5CYII=')
-
     async def asyncSetUp(self):
-        self.client = AsyncClient(
-            transport=ASGITransport(app=server.app), base_url='http://testserver')
+        self.client = AsyncClient(transport=ASGITransport(app=server.app), base_url='http://testserver')
         self.addAsyncCleanup(self.client.aclose)
-        self.workdirs = []
-        self.artifact = self.PNG
-        self.attachments = []
-        self.process = Mock(returncode=0)
-        self.process.communicate = AsyncMock(return_value=(events('Image created'), b''))
 
-        async def execute(*command, **kwargs):
-            directory = Path(kwargs['cwd'])
-            paths = [Path(command[i + 1]) for i, arg in enumerate(command) if arg == '--image']
-            self.assertEqual(set(directory.iterdir()), set(paths))
-            self.attachments.append([path.read_bytes() for path in paths])
-            self.workdirs.append(directory)
-            if self.artifact is not None:
-                (directory / 'output.png').write_bytes(self.artifact)
-            return self.process
+    async def post(self, payload=None, key='test-token'):
+        return await self.client.post('/generate-image', json=payload or {'prompt': 'Cat', 'model': 'client-model'},
+                                      headers={'X-API-Key': key})
 
-        for target, attribute, options in (
-            (server.asyncio, 'create_subprocess_exec', {'side_effect': execute}),
-            (server, 'resolve_codex_executable', {'return_value': 'codex-test'}),
-            (server, 'API_TOKEN', {'new': 'test-token'}),
-        ):
-            patcher = patch.object(target, attribute, **options)
-            mocked = patcher.start()
-            self.addCleanup(patcher.stop)
-            if attribute == 'create_subprocess_exec':
-                self.execute = mocked
-
-    async def post(self, payload=None, headers=None):
-        return await self.client.post('/generate-image', json=(
-            {'prompt': 'Vẽ chú mèo trên nền trong suốt', 'model': 'client-model'}
-            if payload is None else payload), headers=(
-            {'X-API-Key': 'test-token'} if headers is None else headers))
-
-    async def test_returns_actual_png_bytes_and_cleans_directory(self):
-        response = await self.post()
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json(), {
-            'success': True, 'output_format': 'png', 'usage': USAGE,
-            'data': [{'b64_json': base64.b64encode(self.PNG).decode('ascii')}]})
-        command = self.execute.call_args.args
-        self.assertEqual(command, (
-            'codex-test', '--ask-for-approval', 'never',
-            '--enable', 'image_generation', 'exec', '--json', '--model', 'client-model',
-            '--skip-git-repo-check', '--sandbox', 'workspace-write', '-'))
-        prompt = self.process.communicate.call_args.kwargs['input'].decode('utf-8')
-        self.assertIn('$imagegen', prompt)
-        self.assertIn('output.png', prompt)
-        self.assertTrue(prompt.rstrip('\n').endswith('Vẽ chú mèo trên nền trong suốt'))
-        self.assertFalse(self.workdirs[0].exists())
-
-    async def test_requires_authentication_without_starting_codex(self):
-        for headers in ({}, {'X-API-Key': 'wrong'}):
-            self.assertEqual((await self.post(headers=headers)).status_code, 401)
-        self.execute.assert_not_called()
-
-    async def test_five_references_are_attached_in_order_with_client_defined_roles(self):
-        images = [self.PNG + bytes([i]) for i in range(5)]
-        prompt = 'Image 1 is a head, images 2-5 are separate body parts. Assemble them.'
-        response = await self.post({'model': 'client-model', 'prompt': prompt,
-            'reference_images': ['data:image/png;base64,' + base64.b64encode(png).decode()
-                                 for png in images]})
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(self.attachments[0], images)
-        sent = self.process.communicate.call_args.kwargs['input'].decode()
-        self.assertIn(prompt, sent)
-        self.assertIn('referenced_image_paths', sent)
-        self.assertNotIn('canonical character identity', sent)
-        self.assertNotIn('modular Lego', sent)
-        self.assertFalse(self.workdirs[0].exists())
-
-    async def test_rejects_invalid_or_too_many_references(self):
-        image = 'data:image/png;base64,' + base64.b64encode(self.PNG).decode()
-        for references in ([image] * 6, ['local.png'], ['data:image/png;base64,!!!'],
-                           ['data:image/png;base64,YmFk']):
-            with self.subTest(references=references):
-                response = await self.post({'model': 'client-model', 'prompt': 'Edit',
-                                            'reference_images': references})
-                self.assertEqual(response.status_code, 422)
-        self.execute.assert_not_called()
-
-    async def test_total_reference_size_is_checked_before_spawning(self):
-        image = 'data:image/png;base64,' + base64.b64encode(self.PNG).decode()
-        with patch.object(server, 'MAX_IMAGE_BYTES', len(self.PNG) * 2):
-            response = await self.post({'model': 'client-model', 'prompt': 'Edit',
-                                       'reference_images': [image] * 3})
-        self.assertEqual(response.status_code, 422)
-        self.execute.assert_not_called()
-
-    async def test_validates_prompt_and_requires_explicit_model(self):
-        for payload in ({}, {'prompt': 'Cat'}, {'model': 'client-model'},
-                        {'prompt': '', 'model': 'client-model'},
-                        {'prompt': ' \n\t', 'model': 'client-model'},
-                        {'prompt': 'Cat', 'model': 'bad model!'},
-                        {'prompt': 'Cat', 'model': ''},
-                        {'prompt': 'Cat', 'model': 'client-model', 'path': '/tmp/a'}):
-            with self.subTest(payload=payload):
+    async def test_auth_validation_and_no_unnecessary_backend_call(self):
+        with patch.object(server, 'generate_one', new_callable=AsyncMock) as generate:
+            self.assertEqual((await self.post(key='wrong')).status_code, 401)
+            for payload in ({'prompt': ' ', 'model': 'client-model'},
+                            {'prompt': 'Cat', 'model': 'client-model', 'size': [0, 10]},
+                            {'prompt': 'Cat', 'model': 'client-model', 'quality': 'unknown'},
+                            {'prompt': 'Cat', 'model': 'client-model', 'reference_images': ['bad']},
+                            {'prompt': 'Cat', 'model': 'client-model', 'reference_images': ['bad'] * 6}):
                 self.assertEqual((await self.post(payload)).status_code, 422)
-        self.execute.assert_not_called()
+            generate.assert_not_called()
 
-    async def test_large_prompt_uses_stdin(self):
-        prompt = 'Vẽ mèo\n' * 30000
-        response = await self.post({'prompt': prompt, 'model': 'client-model'})
+    async def test_image_endpoint_delegates_files_to_python_backend(self):
+        payload = {'success': True, 'data': [{'b64_json': 'PNG'}], 'usage': USAGE,
+                   'metrics': {'model_steps': 2, 'image_tool_calls': 1}}
+        with patch.object(server, 'generate_one', new_callable=AsyncMock, return_value=payload) as generate:
+            response = await self.post({'prompt': 'Cat', 'model': 'client-model', 'size': [512, 512],
+                                        'quality': 'high', 'transparent': True})
         self.assertEqual(response.status_code, 200)
-        self.assertNotIn(prompt, self.execute.call_args.args)
-        sent = self.process.communicate.call_args.kwargs['input'].decode('utf-8')
-        self.assertTrue(sent.rstrip('\n').endswith(prompt.rstrip('\n')))
+        self.assertEqual(response.json(), payload)
+        data, references, _ = generate.call_args.args
+        self.assertEqual(data.size, (512, 512))
+        self.assertTrue(data.transparent)
+        self.assertEqual(data.quality, 'high')
+        self.assertEqual(references, [])
 
-    async def test_successful_text_without_an_image_is_not_success(self):
-        self.artifact = None
-        response = await self.post()
-        self.assertEqual(response.status_code, 502)
-        self.assertEqual(response.json()['detail'], 'Codex did not produce a PNG image')
-        self.assertFalse(self.workdirs[0].exists())
-
-    async def test_rejects_text_disguised_as_png(self):
-        self.artifact = b'<svg>not a generated PNG</svg>'
-        self.assertEqual((await self.post()).status_code, 502)
-        self.assertFalse(self.workdirs[0].exists())
-
-    async def test_rejects_oversize_image(self):
-        with patch.object(server, 'MAX_IMAGE_BYTES', len(self.PNG) - 1):
+    async def test_image_failure_preserves_usage_and_metrics(self):
+        metrics = {'model_steps': 3, 'image_tool_calls': 0}
+        with patch.object(server, 'generate_one', new_callable=AsyncMock,
+                          side_effect=server.ImageFailure('Image budget exhausted', usage=USAGE, metrics=metrics)):
             response = await self.post()
         self.assertEqual(response.status_code, 502)
-        self.assertFalse(self.workdirs[0].exists())
+        self.assertEqual(response.json()['usage'], USAGE)
+        self.assertEqual(response.json()['metrics'], metrics)
 
-    async def test_rejects_symlink_to_file_outside_request(self):
-        self.artifact = None
-        execute = self.execute.side_effect
-        with tempfile.TemporaryDirectory() as directory:
-            outside = Path(directory) / 'private.png'
-            outside.write_bytes(self.PNG)
-
-            async def symlink_output(*command, **kwargs):
-                process = await execute(*command, **kwargs)
-                (Path(kwargs['cwd']) / 'output.png').symlink_to(outside)
-                return process
-
-            self.execute.side_effect = symlink_output
-            response = await self.post()
-        self.assertEqual(response.status_code, 502)
-        self.assertFalse(self.workdirs[0].exists())
-
-    async def test_cli_failure_does_not_expose_diagnostics_or_return_image(self):
-        self.process.returncode = 1
-        self.process.communicate.return_value = (b'private output', b'private error')
-        response = await self.post()
-        self.assertEqual(response.status_code, 500)
-        self.assertEqual(response.json(), {'detail': 'Codex image generation failed'})
-        self.assertFalse(self.workdirs[0].exists())
-
-    async def test_spawn_failure_cleans_directory(self):
-        self.execute.side_effect = FileNotFoundError('codex')
-        response = await self.post()
-        self.assertEqual(response.status_code, 503)
-        self.assertFalse(Path(self.execute.call_args.kwargs['cwd']).exists())
-
-    async def test_missing_cli_returns_503_without_spawning(self):
-        with patch.object(server, 'resolve_codex_executable', side_effect=
-                          server.HTTPException(503, 'Codex CLI not found')):
-            response = await self.post()
-        self.assertEqual(response.status_code, 503)
-        self.execute.assert_not_called()
-
-    async def test_timeout_kills_process_and_cleans_directory(self):
-        self.process.communicate.side_effect = [asyncio.TimeoutError(), (b'', b'')]
-        response = await self.post()
-        self.assertEqual(response.status_code, 504)
-        self.process.kill.assert_called_once_with()
-        self.assertEqual(self.process.communicate.await_count, 2)
-        self.assertFalse(self.workdirs[0].exists())
-
-    async def test_cancellation_kills_process_and_cleans_directory(self):
-        self.process.communicate.side_effect = [asyncio.CancelledError(), (b'', b'')]
-        with self.assertRaises(asyncio.CancelledError):
-            await self.post()
-        self.process.kill.assert_called_once_with()
-        self.assertFalse(self.workdirs[0].exists())
+    def test_cumulative_and_repeated_cli_usage_is_not_summed(self):
+        self.assertEqual(server.parse_codex_events(events('one') + b'\n' + events('two'))[1], USAGE)
 
 
 class CodexExecutableTests(unittest.TestCase):

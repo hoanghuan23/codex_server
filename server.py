@@ -15,12 +15,12 @@ from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from template_service import load_config, load_template
+from codex_image_service import ImageFailure, checked_png, generate_one
 
 load_dotenv()
 app = FastAPI()
 
 API_TOKEN = os.environ["CODEX_API_TOKEN"]
-IMAGE_GENERATION_TIMEOUT = 600
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 
 
@@ -60,7 +60,9 @@ def parse_codex_events(stdout):
     fields = ("input_tokens", "cached_input_tokens", "output_tokens")
     if usages and all(isinstance(u, dict) and all(type(u.get(k)) is int and u[k] >= 0
                      for k in fields) and u["cached_input_tokens"] <= u["input_tokens"] for u in usages):
-        usage = {k: sum(u[k] for u in usages) for k in fields}
+        # Codex reports cumulative usage for the current exec thread.
+        # Repeated completion/snapshot events must not be summed.
+        usage = {k: usages[-1][k] for k in fields}
         usage["total_tokens"] = usage["input_tokens"] + usage["output_tokens"]
     return messages[-1] if messages else "", usage, failed
 
@@ -90,6 +92,9 @@ class GenerateRequest(BaseModel):
 class GenerateImageRequest(GenerateRequest):
     """Optional PNG data URLs, passed to Codex as actual image attachments."""
     reference_images: list[str] = Field(default_factory=list, max_length=5)
+    size: tuple[int, int] | None = None
+    quality: str = Field(default="medium", pattern=r"^(low|medium|high|auto)$")
+    transparent: bool = False
 
 
 def decode_reference_images(values):
@@ -106,6 +111,10 @@ def decode_reference_images(values):
         total += len(data)
         if not data.startswith(b"\x89PNG\r\n\x1a\n") or total > MAX_IMAGE_BYTES:
             raise HTTPException(422, "References must be PNG images, maximum 20 MiB total")
+        try:
+            checked_png(data)
+        except ImageFailure as exc:
+            raise HTTPException(422, 'Reference image is not a valid static PNG') from exc
         images.append(data)
     return images
 
@@ -124,94 +133,19 @@ async def generate_image(
     data: GenerateImageRequest,
     x_api_key: str | None = Header(default=None)
 ):
-    """Generate one PNG through the logged-in Codex CLI and return its base64."""
+    """Generate one image without asking an agent to manage its output files."""
     if x_api_key != API_TOKEN:
         raise HTTPException(401, "Unauthorized")
     if not data.prompt.strip():
         raise HTTPException(422, "Image prompt must not be blank")
-
+    if data.size and any(not 1 <= n <= 8192 for n in data.size):
+        raise HTTPException(422, "Image dimensions must be 1..8192")
     references = decode_reference_images(data.reference_images)
-    with tempfile.TemporaryDirectory() as workdir:
-        output = Path(workdir) / "output.png"
-        image_args = []
-        reference_paths = []
-        for index, image in enumerate(references, 1):
-            path = Path(workdir) / f"reference_{index}.png"
-            path.write_bytes(image)
-            image_args.extend(["--image", str(path)])
-            reference_paths.append(str(path))
-        prompt = (
-             "$imagegen\n"
-            "Generate exactly one image using the image generation tool.\n"
-            "Do not use SVG, HTML, or drawing code.\n"
-            "Save the generated PNG as output.png in the current directory.\n"
-            "If generation fails, do not create output.png.\n\n"
-            f"Prompt: {data.prompt}\n"
-        )
-        if reference_paths:
-            prompt += (
-                "\nThe attached reference images are saved here, in attachment order: "
-                + json.dumps(reference_paths)
-                + "\nInspect these images and pass them to the image generation tool as "
-                  "referenced_image_paths. The client prompt defines the role of each "
-                  "image and the requested changes. Do not generate from text alone.\n"
-            )
-        try:
-            process = await asyncio.create_subprocess_exec(
-                resolve_codex_executable(),
-                "--ask-for-approval", "never",
-                "--enable", "image_generation",
-                "exec", "--json", "--model", data.model,
-                "--skip-git-repo-check",
-                "--sandbox", "workspace-write", *image_args, "-",
-                cwd=workdir,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
-            )
-        except OSError as exc:
-            raise HTTPException(
-                503, "Could not start Codex CLI; check CODEX_CLI_PATH or PATH"
-            ) from exc
-
-        try:
-            stdout, _stderr = await asyncio.wait_for(
-                process.communicate(input=prompt.encode("utf-8")),
-                timeout=IMAGE_GENERATION_TIMEOUT
-            )
-        except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
-            try:
-                process.kill()
-            except ProcessLookupError:
-                pass
-            await process.communicate()
-            if isinstance(exc, asyncio.CancelledError):
-                raise
-            raise HTTPException(504, "Codex image generation timed out") from exc
-
-        _text, usage, failed = parse_codex_events(stdout)
-        if process.returncode != 0 or failed:
-            return generation_error(500, "Codex image generation failed", usage)
-
-        # Only read the fixed artifact in this request's directory, never a path
-        # supplied by the client or extracted from the model's response text.
-        try:
-            if output.is_symlink() or not output.is_file():
-                return generation_error(502, "Codex did not produce a PNG image", usage)
-            if output.stat().st_size > MAX_IMAGE_BYTES:
-                return generation_error(502, "Generated image exceeds the 20 MiB limit", usage)
-            image_bytes = output.read_bytes()
-        except OSError:
-            return generation_error(502, "Could not read the generated image", usage)
-        if not image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
-            return generation_error(502, "Codex did not produce a PNG image", usage)
-
-        return {
-            "success": True,
-            "output_format": "png",
-            "usage": usage,
-            "data": [{"b64_json": base64.b64encode(image_bytes).decode("ascii")}]
-        }
+    try:
+        return await generate_one(data, references, resolve_codex_executable)
+    except ImageFailure as error:
+        return JSONResponse(status_code=error.status, content={
+            "detail": str(error), "usage": error.usage, "metrics": error.metrics})
 
 
 @app.post("/analyze")
