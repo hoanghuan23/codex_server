@@ -9,7 +9,6 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-import httpx
 from PIL import Image
 
 import codex_image_service as service
@@ -132,28 +131,11 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught.exception.status, 504)
         process.kill.assert_called_once()
 
-    async def test_direct_api_has_no_intermediate_model_or_agent(self):
-        response = httpx.Response(200, json={'usage': {'input_tokens': 100, 'output_tokens': 20},
-            'data': [{'b64_json': base64.b64encode(png()).decode()}]})
-        client = Mock()
-        client.__aenter__ = AsyncMock(return_value=client)
-        client.__aexit__ = AsyncMock()
-        client.post = AsyncMock(return_value=response)
-        with patch.object(service.httpx, 'AsyncClient', return_value=client), \
-                patch.dict(os.environ, {'OPENAI_API_KEY': 'test-only', 'OPENAI_IMAGE_MODEL': 'gpt-image-fixture'}):
-            output, usage, metrics = await service.openai_image(self.data(), [png()] * 5)
-        self.assertEqual(output, png())
-        self.assertTrue(client.post.call_args.args[0].endswith('/images/edits'))
-        self.assertEqual(len(client.post.call_args.kwargs['files']), 5)
-        self.assertEqual(metrics['model_steps'], 0)
-        self.assertEqual(metrics['image_tool_calls'], 1)
-        self.assertEqual(usage['total_tokens'], 120)
-
     async def test_server_cache_survives_response_retry_without_new_image(self):
         data = self.data()
         usage = {'input_tokens': 100, 'cached_input_tokens': 10, 'output_tokens': 20, 'total_tokens': 120}
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
-                'CODEX_IMAGE_CACHE_DIR': directory, 'CODEX_IMAGE_BACKEND': 'codex'}), \
+                'CODEX_IMAGE_CACHE_DIR': directory}), \
                 patch.object(service, 'codex_image', new_callable=AsyncMock,
                              return_value=(png(), usage, {'model_steps': 2, 'image_tool_calls': 1})) as generate:
             first, second = await asyncio.gather(service.generate_one(data, [], lambda: 'codex'),

@@ -1,4 +1,4 @@
-"""Single-image backends. No file operations are delegated to the model."""
+"""Single-image generation through Codex CLI. No file operations are delegated to the model."""
 import asyncio
 import base64
 import hashlib
@@ -10,7 +10,6 @@ import tempfile
 import time
 import weakref
 
-import httpx
 from PIL import Image, ImageOps
 
 MAX_BYTES = 20 * 1024 * 1024
@@ -261,67 +260,14 @@ async def codex_image(data, references, executable, timeout=600):
             await stderr_task
 
 
-async def openai_image(data, references, timeout=600):
-    key = os.getenv('OPENAI_API_KEY')
-    model = os.getenv('OPENAI_IMAGE_MODEL') or data.model
-    if not key or not model.startswith('gpt-image-'):
-        raise ImageFailure('Direct image backend needs OPENAI_API_KEY and a GPT Image model', status=503)
-    base = os.getenv('OPENAI_BASE_URL', 'https://api.openai.com/v1').rstrip('/')
-    ratio = data.size[0] / data.size[1] if data.size else 1
-    size = '1536x1024' if ratio > 1.2 else '1024x1536' if ratio < 0.8 else '1024x1024'
-    body = {'model': model, 'prompt': data.prompt, 'n': 1, 'size': size,
-            'quality': data.quality, 'output_format': 'png',
-            'background': 'transparent' if data.transparent else 'opaque'}
-    metrics = {'backend': 'openai', 'usage_scope': 'image_model', 'model_steps': 0,
-               'image_tool_calls': 1, 'tool_calls': 1, 'other_tool_calls': 0,
-               'image_model': model, 'generation_size': size}
-    try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            headers = {'Authorization': 'Bearer ' + key}
-            if references:
-                response = await client.post(base + '/images/edits', headers=headers,
-                    data={k: str(v) for k, v in body.items()},
-                    files=[('image[]', (f'reference_{i}.png', image, 'image/png'))
-                           for i, image in enumerate(references)])
-            else:
-                response = await client.post(base + '/images/generations', headers=headers, json=body)
-            if response.is_error:
-                raise ImageFailure('Image API returned HTTP ' + str(response.status_code), metrics=metrics,
-                                   status=502)
-            try:
-                payload = response.json()
-            except ValueError as exc:
-                raise ImageFailure('Image API returned invalid JSON', metrics=metrics) from exc
-    except httpx.HTTPError as exc:
-        # Never silently fall back to Codex or retry a possibly successful generation.
-        raise ImageFailure('Image API connection failed; no automatic retry', status=502, metrics=metrics) from exc
-    raw_usage = payload.get('usage')
-    usage = None
-    if isinstance(raw_usage, dict):
-        usage = {k: raw_usage.get(k) for k in ('input_tokens', 'output_tokens')}
-        usage['cached_input_tokens'] = raw_usage.get('input_tokens_details', {}).get('cached_tokens', 0)
-        if all(type(v) is int and v >= 0 for v in usage.values()):
-            usage['total_tokens'] = usage['input_tokens'] + usage['output_tokens']
-        else:
-            usage = None
-    try:
-        image = base64.b64decode(payload['data'][0]['b64_json'], validate=True)
-    except (KeyError, IndexError, TypeError, ValueError) as exc:
-        raise ImageFailure('Image API response has no PNG', usage=usage, metrics=metrics) from exc
-    return image, usage, metrics
-
-
 _locks = weakref.WeakValueDictionary()
 
 
 async def generate_one(data, references, executable):
-    backend = os.getenv('CODEX_IMAGE_BACKEND', 'codex')
-    if backend not in ('codex', 'openai'):
-        raise ImageFailure('CODEX_IMAGE_BACKEND must be codex or openai', status=503)
     # A persistent, content-addressed response survives client disconnects/retries.
-    recipe = {'request': data.model_dump(), 'backend': backend,
-              'image_model': os.getenv('OPENAI_IMAGE_MODEL'),
-              'api_base': os.getenv('OPENAI_BASE_URL'), 'version': 1}
+    # Keep the original Codex cache key shape so existing images remain reusable.
+    recipe = {'request': data.model_dump(), 'backend': 'codex',
+              'image_model': None, 'api_base': None, 'version': 1}
     identity = hashlib.sha256(json.dumps(recipe, sort_keys=True).encode()).hexdigest()
     directory = Path(os.getenv('CODEX_IMAGE_CACHE_DIR', str(Path(__file__).parent / '.image_cache')))
     directory.mkdir(parents=True, exist_ok=True)
@@ -335,8 +281,7 @@ async def generate_one(data, references, executable):
                     'metrics': {**payload['metrics'], 'model_steps': 0, 'image_tool_calls': 0,
                                 'tool_calls': 0, 'elapsed_seconds': 0, 'cache_hit': True}}
         started = time.monotonic()
-        image, usage, metrics = (await openai_image(data, references) if backend == 'openai'
-                                 else await codex_image(data, references, executable()))
+        image, usage, metrics = await codex_image(data, references, executable())
         try:
             image = checked_png(image, data.size, data.transparent)
         except ImageFailure as exc:

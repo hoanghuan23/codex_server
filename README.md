@@ -132,10 +132,11 @@ trả HTTP 503. Khởi động lại Uvicorn sau khi cập nhật để nạp en
 Header `X-API-Key` phải trùng `CODEX_API_TOKEN`. Response chứa PNG trong
 `data[0].b64_json`, `usage` và `metrics`.
 
-### Backend Codex (mặc định)
+### Sinh ảnh qua Codex CLI
 
-`CODEX_IMAGE_BACKEND=codex` dùng Codex app-server đã đăng nhập, được kiểm thử với
-CLI 0.172.0. `model` vẫn là model Codex do client chọn. Mỗi ảnh có thread mới,
+Server chỉ sinh ảnh qua `codex app-server` của Codex CLI đã đăng nhập, được kiểm
+thử với CLI 0.172.0; không cần OpenAI API key riêng. `model` là model Codex do
+client chọn. Mỗi ảnh có thread mới,
 `ephemeral=true`, prompt nền chuyên biệt, reasoning `low`, tắt shell, web, apps,
 multi-agent và tự nạp skill. Không gọi `$imagegen`, không yêu cầu agent copy,
 resize hay kiểm tra file. Reference được gửi một lần dưới dạng localImage trong
@@ -152,32 +153,12 @@ cấp tham số chất lượng render riêng. Pillow kiểm tra PNG, alpha và 
 `size`; sprite dùng contain/pad để giữ toàn bộ silhouette. Backend không xóa nền.
 Reference cũng được kiểm tra bằng Pillow trước khi gửi model.
 
-### Backend Image API trực tiếp
-
-Đặt trong môi trường server:
-
-```dotenv
-CODEX_IMAGE_BACKEND=openai
-OPENAI_API_KEY=your-openai-api-key
-OPENAI_IMAGE_MODEL=your-gpt-image-model-id
-```
-
-`OPENAI_IMAGE_MODEL` phải là model `gpt-image-*` có quyền sử dụng. Nếu không đặt,
-`model` trong request phải là ID GPT Image hợp lệ. Không tự thay model Codex.
-`OPENAI_BASE_URL` tùy chọn, mặc định `https://api.openai.com/v1`.
-
-Backend gọi `/images/generations`, hoặc multipart `/images/edits` khi có ảnh tham
-chiếu, `n=1`, PNG, quality và background được truyền trực tiếp. Không tạo phiên
-agent hay gọi model văn bản trung gian. Chọn kích thước generation theo tỷ lệ
-(1024×1024, 1536×1024 hoặc 1024×1536) rồi resize bằng Pillow về canvas yêu cầu.
-Xem [OpenAI Image API](https://developers.openai.com/api/docs/guides/image-generation).
-
 ### Cache và usage
 
 Response thành công được ghi atomic vào `CODEX_IMAGE_CACHE_DIR` (mặc định
 `.image_cache` cạnh module). Cache qua được restart; request đồng thời cùng key
 được gộp trong một process. Chạy Uvicorn một worker nếu cần bảo đảm gộp request
-đồng thời. Đổi prompt/model/ảnh tham chiếu/size/quality/backend sẽ đổi key.
+đồng thời. Đổi prompt/model/ảnh tham chiếu/size/quality sẽ đổi key.
 Client disconnect sau khi response đã được lưu có thể retry mà không sinh lại.
 Cache hit trả usage bằng 0, số bước model và lần sinh ảnh bằng 0; không cộng lại
 usage gốc. Không xóa cache khi khởi động lại.
@@ -190,8 +171,6 @@ không suy số lần gọi từ số file PNG. Không có event thì để unkn
 
 `usage_scope=orchestrator` cho Codex chỉ gồm token model trung gian mà Codex báo;
 chi phí/token nội bộ của tool ảnh không được backend này cung cấp.
-`usage_scope=image_model` cho Image API có cả token model ảnh, nên không so sánh
-hai loại usage như cùng một đại lượng.
 
 `/analyze` và `/generate` vẫn dùng `codex exec --json`; parser lấy snapshot usage
 cuối, không cộng các completion lặp. Response text chỉ chứa thông điệp cuối.
