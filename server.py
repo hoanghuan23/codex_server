@@ -87,6 +87,7 @@ class GenerateRequest(BaseModel):
 
     prompt: str = Field(min_length=1)
     model: str = Field(min_length=1, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$")
+    reference_images: list[str] = Field(default_factory=list, max_length=5)
 
 
 class GenerateImageRequest(GenerateRequest):
@@ -125,7 +126,10 @@ async def generate(
     x_api_key: str | None = Header(default=None)
 ):
     # The client supplies all content instructions and context.
-    return await analyze(Request(prompt=data.prompt, model=data.model), x_api_key)
+    if x_api_key != API_TOKEN:
+        raise HTTPException(401, "Unauthorized")
+    references = decode_reference_images(data.reference_images)
+    return await run_generation(Request(prompt=data.prompt, model=data.model), references)
 
 
 @app.post("/generate-image", tags=["generation"])
@@ -156,7 +160,16 @@ async def analyze(
     if x_api_key != API_TOKEN:
         raise HTTPException(401, "Unauthorized")
 
+    return await run_generation(data)
+
+
+async def run_generation(data: Request, references=()):
     with tempfile.TemporaryDirectory() as workdir:
+        attachments = []
+        for index, raw in enumerate(references):
+            path = Path(workdir) / f"reference_{index + 1}.png"
+            path.write_bytes(raw)
+            attachments.extend(["--image", str(path)])
         # Prompt chứa toàn bộ dữ liệu có thể vượt giới hạn đối số của hệ điều hành.
         prompt_input = data.prompt.encode("utf-8")
         try:
@@ -170,6 +183,7 @@ async def analyze(
                 "--skip-git-repo-check",
                 "--sandbox",
                 "read-only",
+                *attachments,
                 "-",
                 cwd=workdir,
                 stdin=asyncio.subprocess.PIPE,
